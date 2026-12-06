@@ -74,7 +74,10 @@ static struct writebuf_struct {
 	UB d[BLOCKSIZE];
 	UW addr;
 	W size;
+	UB m[BLOCKSIZE / 8];	/* bytes received (PIC32MM double words) */
 } writebuf[WRITEBUFSIZE];
+
+static void mm_slot_new(struct writebuf_struct *p);
 static W writebufrsize = 0;
 static W writebufwsize = 0;
 static struct writebuf_struct *wp = NULL;
@@ -924,6 +927,7 @@ static void rsproc()
 			wp = writebuf + writebufwsize++;
 			wp->addr = l;
 			wp->size = 0;
+			mm_slot_new(wp);
 		}
 	}
 
@@ -933,6 +937,7 @@ static void rsproc()
 	while (wp->size < i)
 		wp->d[wp->size++] = 0xff;
 	wp->d[i] = c;
+	wp->m[i >> 3] |= 1 << (i & 7);
 	if (wp->size == i)
 		wp->size++;
 	linewpos++;
@@ -947,7 +952,6 @@ static void rsproc()
 /* 13-1, 14-1) instead of the MIPS32 helper used for PIC32MX.    */
 /* ============================================================ */
 
-#define MM_ROWBYTES 256	/* 64-word rows */
 #define MM_CFGBLOCK 0x1fc01400	/* the 1 KB block holding the config words */
 
 static UW mm_nvm = 0;	/* NVMCON offset (0x2380 GPL, 0x2930 GPM); 0 = not MM */
@@ -1007,86 +1011,111 @@ static UW mm_read(UW a)
 	return 0;
 }
 
-static UW mm_word(const UB *d)
+/*
+ * PIC32MM Flash has ECC over each 8-byte double word, which must be
+ * programmed once after erase.  The writer programs double words
+ * (NVMOP = 0010): one as soon as all its 8 bytes have arrived, the
+ * rest at the end of the file with the missing bytes 0xFF.  A double
+ * word still incomplete when its block is flushed mid-stream (CDC) is
+ * kept in mm_frag[] and merged back if the block comes again.
+ */
+#define MM_FRAGS 64
+static struct {
+	UW a;		/* 8-byte aligned address, 0 = free */
+	UB d[8];
+	UB m;		/* bytes present */
+} mm_frag[MM_FRAGS];
+
+static void mm_slot_new(struct writebuf_struct *p)
 {
-	return d[0] | ((UW)d[1] << 8) | ((UW)d[2] << 16) | ((UW)d[3] << 24);
+	W i, k, off;
+
+	for (i = 0; i < BLOCKSIZE / 8; i++)
+		p->m[i] = 0;
+	for (i = 0; i < MM_FRAGS; i++) {
+		if ((mm_frag[i].a == 0) || ((mm_frag[i].a & ADDRHMASK) != p->addr))
+			continue;
+		off = mm_frag[i].a - p->addr;
+		while (p->size < off + 8)
+			p->d[p->size++] = 0xff;
+		for (k = 0; k < 8; k++)
+			if (mm_frag[i].m & (1 << k))
+				p->d[off + k] = mm_frag[i].d[k];
+		p->m[off >> 3] |= mm_frag[i].m;
+		mm_frag[i].a = 0;
+	}
 }
 
-/* Write one 64-word row at physical address addr, then read it back. */
-static void mm_row(UW addr, const UB *d)
+/* Table 14-1 steps 1-3 for double-word writes, once per batch: a1 =
+ * NVMCON value (WREN, NVMOP = 0010), a2 = WR, s1/s2 = unlock keys,
+ * a0 = NVMCON address, boot Flash write protection off. */
+static void mm_dwprep(void)
 {
-	W k, timeout;
-	UW v, w;
+	icsp_XferInstruction(0x400250a0);	/* ori a1, $0, 0x4002 */
+	icsp_XferInstruction(0x800050c0);	/* ori a2, $0, 0x8000 */
+	icsp_XferInstruction(0xaa9941b1);	/* lui s1, 0xaa99 */
+	icsp_XferInstruction(0x66555231);	/* ori s1, s1, 0x6655 */
+	icsp_XferInstruction(0x556641b2);	/* lui s2, 0x5566 */
+	icsp_XferInstruction(0x99aa5252);	/* ori s2, s2, 0x99aa */
+	icsp_XferInstruction(0xbf8041a4);	/* lui a0, 0xbf80 */
+	icsp_XferInstruction((mm_nvm << 16) | 0x5084);	/* ori a0, a0, NVMCON */
+	icsp_XferInstruction(0x80005260);	/* ori s3, $0, 0x8000 */
+	icsp_XferInstruction(0x0010fa24);	/* sw s1, 16(a0)  NVMKEY */
+	icsp_XferInstruction(0x0010fa44);	/* sw s2, 16(a0)  NVMKEY */
+	icsp_XferInstruction(0x0070fa64);	/* sw s3, 112(a0) NVMBPB: BWPAUNLK */
+	icsp_XferInstruction(0x0c000c00);
+}
 
-	for (k = 0; k < MM_ROWBYTES; k++)
-		if (d[k] != 0xff)
-			break;
-	if (k == MM_ROWBYTES)
+/* Program the double word at addr (bytes not in m are 0xFF), then
+ * read it back. */
+static void mm_dw(UW addr, const UB *d, UB m)
+{
+	UW w[2], v;
+	W k, timeout;
+
+	for (k = 0; k < 2; k++)
+		w[k] = 0;
+	for (k = 7; k >= 0; k--)
+		w[k >> 2] = (w[k >> 2] << 8) | ((m & (1 << k)) ? d[k] : 0xff);
+	if ((w[0] & w[1]) == 0xffffffff)
 		return;
 
-	/* Table 13-1: the row into SRAM at 0xA0000000 */
-	icsp_XferInstruction(0xa00041a4);		/* lui a0, 0xa000 */
-	for (k = 0; k < MM_ROWBYTES; k += 4) {
-		v = mm_word(d + k);
-		icsp_XferInstruction((v & 0xffff0000) | 0x41a5);	/* lui a1, hi */
-		icsp_XferInstruction((v << 16) | 0x50a5);	/* ori a1, a1, lo */
-		icsp_XferInstruction(((UW)k << 16) | 0xf8a4);	/* sw a1, k(a0) */
-		icsp_XferInstruction(0x0c000c00);
+	icsp_XferInstruction((addr & 0xffff0000) | 0x41a8);	/* lui t0, hi */
+	icsp_XferInstruction((addr << 16) | 0x5108);	/* ori t0, t0, lo */
+	icsp_XferInstruction(0x0020f904);		/* sw t0, 32(a0) NVMADDR */
+	for (k = 0; k < 2; k++) {
+		icsp_XferInstruction((w[k] & 0xffff0000) | 0x41a9);	/* lui t1 */
+		icsp_XferInstruction((w[k] << 16) | 0x5129);	/* ori t1, t1 */
+		icsp_XferInstruction(((UW)(0x30 + 0x10 * k) << 16) | 0xf924);	/* sw t1, NVMDATA0/1 */
 	}
-
-	/* Table 14-1 */
-	icsp_XferInstruction(0x400350a0);	/* 1: ori a1, $0, 0x4003 */
-	icsp_XferInstruction(0x800050c0);	/*    ori a2, $0, 0x8000 */
-	icsp_XferInstruction(0xaa9941b1);	/*    lui s1, 0xaa99 */
-	icsp_XferInstruction(0x66555231);	/*    ori s1, s1, 0x6655 */
-	icsp_XferInstruction(0x556641b2);	/*    lui s2, 0x5566 */
-	icsp_XferInstruction(0x99aa5252);	/*    ori s2, s2, 0x99aa */
-	icsp_XferInstruction(0x000041b0);	/*    lui s0, 0 */
-	icsp_XferInstruction(0xbf8041a4);	/* 2: lui a0, 0xbf80 */
-	icsp_XferInstruction((mm_nvm << 16) | 0x5084);	/* ori a0, a0, NVMCON */
-	icsp_XferInstruction(0x80005260);	/*    ori s3, $0, 0x8000 */
-	/* 3: unlock, BWPAUNLK = 1 (the spec's table repeats step 2's
-	 *    opcodes here; these are the instructions it names) */
-	icsp_XferInstruction(0x0010fa24);	/*    sw s1, 16(a0)  NVMKEY */
-	icsp_XferInstruction(0x0010fa44);	/*    sw s2, 16(a0)  NVMKEY */
-	icsp_XferInstruction(0x0070fa64);	/*    sw s3, 112(a0) NVMBPB */
-	icsp_XferInstruction(0x0c000c00);
-	icsp_XferInstruction((addr & 0xffff0000) | 0x41a8);	/* 4: lui t0, hi */
-	icsp_XferInstruction((addr << 16) | 0x5108);	/*    ori t0, t0, lo */
-	icsp_XferInstruction(0x0020f904);	/*    sw t0, 32(a0)  NVMADDR */
-	icsp_XferInstruction(0x00005200);	/* 5: ori s0, $0, 0 (SRAM) */
-	icsp_XferInstruction(0x0050fa04);	/*    sw s0, 80(a0)  NVMSRCADDR */
-	icsp_XferInstruction(0x0c00eac0);	/* 6: sw a1, 0(a0)   NVMCON = 0x4003 */
+	icsp_XferInstruction(0x0c00eac0);	/* sw a1, 0(a0)  NVMCON */
 	wait10us();
-	icsp_XferInstruction(0xfa44e8c4);	/* 7: sw s1, 16(a0); sw s2, ... */
-	icsp_XferInstruction(0xeb420010);	/*    ... 16(a0); sw a2, 8(a0) WR */
-	timeout = 100;				/* 8: wait for WR = 0 */
+	icsp_XferInstruction(0xfa44e8c4);	/* unlock, WR = 1 */
+	icsp_XferInstruction(0xeb420010);
+	timeout = 100;
 	do {
-		wait100us();
 		v = mm_read(0xbf800000 | mm_nvm);
 	} while ((v & 0x8000) && !mm_rdfail && (timeout-- > 0));
-	if (mm_rdfail)				/* no reads: give it the max */
-		for (k = 0; k < 5; k++)
-			wait1ms();
-	icsp_XferInstruction(0x0c000c00);	/* 9 */
+	if (mm_rdfail)
+		wait1ms();
 	icsp_XferInstruction(0x0c000c00);
-	icsp_XferInstruction(0x400050e0);	/* 10: ori a3, $0, 0x4000 */
-	icsp_XferInstruction(0x0c00ebc1);	/*     sw a3, 4(a0)  NVMCONCLR */
+	icsp_XferInstruction(0x0c000c00);
+	icsp_XferInstruction(0x400050e0);	/* ori a3, $0, 0x4000 */
+	icsp_XferInstruction(0x0c00ebc1);	/* sw a3, 4(a0)  NVMCONCLR: WREN */
 
-	for (k = 0; (k < MM_ROWBYTES) && !mm_rdfail; k += 4) {
-		v = mm_read(0xa0000000 | (addr + k));	/* through kseg1 */
+	for (k = 0; (k < 2) && !mm_rdfail; k++) {
+		v = mm_read(0xa0000000 | (addr + 4 * k));	/* through kseg1 */
 		if (mm_rdfail)
 			break;
-		w = mm_word(d + k);
-		if (((addr + k) & ~0x80) == 0x1fc01760)
-			w &= 0x7fffffff;	/* FSIGN/AFSIGN bit 31 reads 0 */
-		if ((v != w) && (mm_errs++ < 8)) {
+		if (((addr + 4 * k) & ~0x80) == 0x1fc01760)
+			w[k] &= 0x7fffffff;	/* FSIGN/AFSIGN bit 31 reads 0 */
+		if ((v != w[k]) && (mm_errs++ < 8)) {
 			p2ustr("verify error @");
-			p2uuw(addr + k);
+			p2uuw(addr + 4 * k);
 			p2udata(' ');
 			p2uuw(v);
 			p2udata('/');
-			p2uuw(w);
+			p2uuw(w[k]);
 			p2ustr("\r\n");
 			while (p2urpos != p2uwpos)
 				idletask();
@@ -1094,16 +1123,64 @@ static void mm_row(UW addr, const UB *d)
 	}
 }
 
-static void mm_block(struct writebuf_struct *p)
+/* Keep an incomplete double word for later; when full, program the
+ * oldest now (its later bytes would then be lost: reported). */
+static void mm_frag_put(UW a, const UB *d, UB m)
+{
+	W i, k;
+
+	for (i = 0; i < MM_FRAGS; i++)
+		if (mm_frag[i].a == 0)
+			break;
+	if (i == MM_FRAGS) {
+		p2ustr("dword table full @");
+		p2uuw(a);
+		p2ustr("\r\n");
+		mm_dw(a, d, m);
+		return;
+	}
+	mm_frag[i].a = a;
+	for (k = 0; k < 8; k++)
+		mm_frag[i].d[k] = d[k];
+	mm_frag[i].m = m;
+}
+
+/* final: the file has ended, so incomplete double words are written too */
+static void mm_block(struct writebuf_struct *p, W final)
 {
 	W j;
+	UB m;
 
-	while (p->size < BLOCKSIZE)
-		p->d[p->size++] = 0xff;
-	for (j = 0; j < BLOCKSIZE; j += MM_ROWBYTES)
-		mm_row(p->addr + j, p->d + j);
+	mm_dwprep();
+	for (j = 0; j < BLOCKSIZE; j += 8) {
+		if (p->size < j + 8) {
+			while (p->size < BLOCKSIZE)
+				p->d[p->size++] = 0xff;
+		}
+		m = p->m[j >> 3];
+		if (m == 0)
+			continue;
+		if ((m != 0xff) && !final)
+			mm_frag_put(p->addr + j, p->d + j, m);
+		else
+			mm_dw(p->addr + j, p->d + j, m);
+	}
 	idletask();
 }
+
+static void mm_frag_flush(void)
+{
+	W i;
+
+	mm_dwprep();
+	for (i = 0; i < MM_FRAGS; i++)
+		if (mm_frag[i].a) {
+			mm_dw(mm_frag[i].a, mm_frag[i].d, mm_frag[i].m);
+			mm_frag[i].a = 0;
+		}
+}
+
+
 
 
 #define P12_NBUF writebufrsize
@@ -1775,10 +1852,10 @@ void main(void)
 			 * Flash's first row (reset vector) did not take. */
 			for (i = 0; i < writebufrsize; i++)
 				if (writebuf[i].addr == MM_CFGBLOCK)
-					mm_block(writebuf + i);
+					mm_block(writebuf + i, 1);
 			for (i = 0; i < writebufrsize; i++)
 				if (writebuf[i].addr != MM_CFGBLOCK)
-					mm_block(writebuf + i);
+					mm_block(writebuf + i, 1);
 			p2ustr(mm_rdfail ? "verify skipped (no read)\r\n" : mm_errs ? "verify NG\r\n" : "verify ok\r\n");
 			icsp_exit();
 			mm_nvm = 0;
