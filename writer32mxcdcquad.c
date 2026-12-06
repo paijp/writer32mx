@@ -1514,9 +1514,13 @@ static void rsproc(void)
 
 	wp = get_wp(addr);
 	off = addr - wp->addr;
+	/* Records may come out of address order within a block (PIC32MM
+	 * vectors, for one): store at the byte's own offset. */
 	while (wp->size < off)
 		wp->d[wp->size++] = 0xff;
-	wp->d[wp->size++] = c;
+	wp->d[off] = c;
+	if (wp->size == off)
+		wp->size++;
 	linewpos++;
 	addr++;
 }

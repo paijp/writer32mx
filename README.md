@@ -78,6 +78,17 @@ If the incoming data contains a `:` character (Intel HEX record start
 code), the writer switches to programming mode and writes the HEX data to
 the target flash via ICSP.
 
+### Commands
+
+A line starting with one of these is taken by the writer, not forwarded
+(all versions but the 4-target one, which uses `:FE` for target select):
+
+| Line | Action |
+|---|---|
+| `:FF` | reset the target (replies `mclr ( :f0 ---- help)` / `run`) |
+| `:F0` | list these commands |
+| `:F1` | read the target's ID only, nothing erased or written: `IDCODE:` for PIC32 (on PIC32MM also `DEVID:` read through serial execution), `PIC12 DEVID:` for a PIC12F1822-family device, else `IDCODE invalid`; then `run` |
+
 ### Note on DEVCFG0
 
 The DEBUG field in DEVCFG0 must be set to `11b` (debugger disabled,
@@ -181,6 +192,22 @@ pages, so its nonces restart near zero while the server's
 The receiver then rejects every request (HTTP 200 with an empty body)
 as a replay.  After re-flashing a writer that keeps its key, delete the
 server-side `keys/<id>.state` file - or pair a fresh key by barcode.
+
+## PIC32MM (writer32mxcdc.c, writer32mxcdc2.c, writer32mxuart.c)
+
+A target whose IDCODE says PIC32MM (DEVID 0x6Bxx GPL, 0x77xx GPM) is
+programmed per DS60001364: the same ICSP entry, chip erase and serial
+execution as PIC32MX, then each 64-word row is loaded into the target's
+SRAM and written with the spec's microMIPS instruction sequences, and read
+back (`verify ok` / `verify NG`).  Notes from bring-up on a
+PIC32MM0032GPL028:
+
+- Reads use a store to the debug segment answered through the ETAP Data
+  register; the spec's FASTDATA read never got PrAcc here.
+- The config row (0x1FC017xx) is written before the boot Flash's first
+  row: written after it, the first row (reset vector) did not take.
+- FSIGN / AFSIGN bit 31 reads 0 after programming and is not verified.
+- The PIC32MX DEVCFG0 DEBUG fix-up is not applied.
 
 ## PIC12F1822 (LVP)
 

@@ -1602,6 +1602,9 @@ static void passthrough_start(void)
 /* Intel HEX parser                                             */
 /* ============================================================ */
 
+static void cmd_help(void);
+static void id_only(void);
+
 static void rsproc(void)
 {
 	static W linewpos = -1;
@@ -1667,12 +1670,23 @@ static void rsproc(void)
 		 * leave the chip in an undefined state.
 		 */
 		if (!writing) {
-			p2ustr("mclr\r\n");
+			p2ustr("mclr ( :f0 ---- help)\r\n");
 			LAT_MCLR0 = 0;
 			wait1ms();
 			LAT_MCLR0 = 1;
 			p2ustr("run\r\n");
 		}
+		linewpos = -1;
+		return;
+	}
+	if ((linewpos == 0) && (c == 0xf0)) {
+		cmd_help();
+		linewpos = -1;
+		return;
+	}
+	if ((linewpos == 0) && (c == 0xf1)) {
+		if (!writing)
+			id_only();
 		linewpos = -1;
 		return;
 	}
@@ -1717,9 +1731,13 @@ static void rsproc(void)
 
 	wp = get_wp(addr);
 	off = addr - wp->addr;
+	/* Records may come out of address order within a block (PIC32MM
+	 * vectors, for one): store at the byte's own offset. */
 	while (wp->size < off)
 		wp->d[wp->size++] = 0xff;
-	wp->d[wp->size++] = c;
+	wp->d[off] = c;
+	if (wp->size == off)
+		wp->size++;
 	linewpos++;
 	addr++;
 }
@@ -2408,6 +2426,55 @@ static void pic12_run(void)
 	pic12_write();
 	writing = 0;
 	writebufwsize = 0;
+	RPB9R = 2; /* UTX2 */
+	U2RXR = 4; /* RPB8 */
+	U2STA = 0x1400;
+	while ((U2STAbits.URXDA))
+		(void)U2RXREG;
+	LAT_MCLR0 = 1;
+	p2ustr("run\r\n");
+}
+
+
+/* ":F0": the commands this writer takes at the start of a line */
+static void cmd_help(void)
+{
+	p2ustr(":FF reset\r\n:F0 help\r\n:F1 read ID\r\n");
+	p2ustr("HEX: write (PIC32MX / PIC12F1822)\r\ntext: to target\r\n");
+}
+
+/* ":F1": read the target's ID only (PIC32 IDCODE, else PIC12-family
+ * DEVID), nothing erased or written; the target is reset as it leaves. */
+static void id_only(void)
+{
+	UW id;
+
+	RPB9R = 0; /* PGC: i/o */
+	U2RXR = 0; /* park:RPA1 (our MCLR line) */
+	writing = 1;
+	icsp_enter();
+	icsp_SetMode(0x1f, 5);
+	icsp_SetMode(0, 1);
+	id = icsp_XferData(0x00000000);
+	icsp_exit();
+	if ((id != 0) && (id != 0xffffffff)) {
+		p2ustr("IDCODE:");
+		p2uuw(id);
+		p2ustr("\r\n");
+	} else {
+		p12_enter();
+		p12_load(P12_LOADCONF, 0x3fff);
+		p12_inc(6);
+		id = p12_read(P12_READPM);
+		p12_exit();
+		if ((id != 0) && (id != 0x3fff)) {
+			p2ustr("PIC12 DEVID:");
+			p2uuw(id);
+			p2ustr("\r\n");
+		} else
+			p2ustr("IDCODE invalid\r\n");
+	}
+	writing = 0;
 	RPB9R = 2; /* UTX2 */
 	U2RXR = 4; /* RPB8 */
 	U2STA = 0x1400;

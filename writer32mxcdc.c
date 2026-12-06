@@ -1285,6 +1285,9 @@ static W icsp_enter_serial_exec(void)
 /* Intel HEX parser                                             */
 /* ============================================================ */
 
+static void cmd_help(void);
+static void id_only(void);
+
 static void rsproc(void)
 {
 	static W linewpos = -1;
@@ -1352,12 +1355,23 @@ static void rsproc(void)
 		 * leave the chip in an undefined state.
 		 */
 		if (!writing) {
-			p2ustr("mclr\r\n");
+			p2ustr("mclr ( :f0 ---- help)\r\n");
 			LAT_MCLR0 = 0;
 			wait1ms();
 			LAT_MCLR0 = 1;
 			p2ustr("run\r\n");
 		}
+		linewpos = -1;
+		return;
+	}
+	if ((linewpos == 0) && (c == 0xf0)) {
+		cmd_help();
+		linewpos = -1;
+		return;
+	}
+	if ((linewpos == 0) && (c == 0xf1)) {
+		if (!writing)
+			id_only();
 		linewpos = -1;
 		return;
 	}
@@ -1402,9 +1416,13 @@ static void rsproc(void)
 
 	wp = get_wp(addr);
 	off = addr - wp->addr;
+	/* Records may come out of address order within a block (PIC32MM
+	 * vectors, for one): store at the byte's own offset. */
 	while (wp->size < off)
 		wp->d[wp->size++] = 0xff;
-	wp->d[wp->size++] = c;
+	wp->d[off] = c;
+	if (wp->size == off)
+		wp->size++;
 	linewpos++;
 	addr++;
 }
@@ -1458,6 +1476,172 @@ static struct writebuf_struct *get_wp(UW addr)
  * rsproc pad-loop fills any leading gap with 0xff and the per-block
  * tail pad below extends it to BLOCKSIZE.
  */
+/* ============================================================ */
+/* PIC32MM (DS60001364): same ICSP entry, chip erase and serial */
+/* execution as PIC32MX, but a microMIPS core, so rows are      */
+/* written by feeding the spec's microMIPS sequences (Tables     */
+/* 13-1, 14-1) instead of the MIPS32 helper used for PIC32MX.    */
+/* ============================================================ */
+
+#define MM_ROWBYTES 256	/* 64-word rows */
+#define MM_CFGBLOCK 0x1fc01400	/* the 1 KB block holding the config words */
+
+static UW mm_nvm = 0;	/* NVMCON offset (0x2380 GPL, 0x2930 GPM); 0 = not MM */
+static W mm_errs = 0;
+static W mm_rdfail = 0;	/* a read got no answer (PrAcc stayed 0) */
+
+/* PIC32MM by the DEVID field of IDCODE: 0x6Bxx = GPL, 0x77xx = GPM */
+static UW mm_nvm_for(UW idcode)
+{
+	UW dev = (idcode >> 12) & 0xff00;
+
+	if (dev == 0x6b00)
+		return 0x2380;
+	if (dev == 0x7700)
+		return 0x2930;
+	return 0;
+}
+
+/*
+ * Read a word through a debug-segment store: the CPU loads it and
+ * stores it to dmseg (0xFF200010, just past FASTDATA), and the store is
+ * served here as a processor access with PRnW = 1 by reading the ETAP
+ * Data register.  The FASTDATA read of the spec's ReadFromAddress got no
+ * PrAcc on this setup.  Fetches seen meanwhile are given NOPs.
+ */
+static UW mm_read(UW a)
+{
+	UW ctl, v;
+	W n, t;
+
+	icsp_XferInstruction(0xff2041b3);		/* lui s3, 0xff20 */
+	icsp_XferInstruction((a & 0xffff0000) | 0x41a8);	/* lui t0, hi */
+	icsp_XferInstruction((a << 16) | 0x5108);	/* ori t0, t0, lo */
+	icsp_XferInstruction(0x0000fd28);		/* lw t1, 0(t0) */
+	icsp_XferInstruction(0x0010f933);		/* sw t1, 16(s3) */
+	for (n = 0; n < 8; n++) {
+		icsp_SendCommand(ETAP_CONTROL);
+		t = 1000;
+		do
+			ctl = icsp_XferData(0x0004C000);
+		while (!(ctl & (1UL << 18)) && (--t > 0));
+		if (t <= 0)
+			break;
+		if (ctl & (1UL << 19)) {	/* PRnW: the store */
+			icsp_SendCommand(ETAP_DATA);
+			v = icsp_XferData(0);
+			icsp_SendCommand(ETAP_CONTROL);
+			icsp_XferData(0x0000C000);
+			return v;
+		}
+		icsp_SendCommand(ETAP_DATA);	/* a fetch: give it NOPs */
+		icsp_XferData(0x0c000c00);
+		icsp_SendCommand(ETAP_CONTROL);
+		icsp_XferData(0x0000C000);
+	}
+	mm_rdfail++;
+	return 0;
+}
+
+static UW mm_word(const UB *d)
+{
+	return d[0] | ((UW)d[1] << 8) | ((UW)d[2] << 16) | ((UW)d[3] << 24);
+}
+
+/* Write one 64-word row at physical address addr, then read it back. */
+static void mm_row(UW addr, const UB *d)
+{
+	W k, timeout;
+	UW v, w;
+
+	for (k = 0; k < MM_ROWBYTES; k++)
+		if (d[k] != 0xff)
+			break;
+	if (k == MM_ROWBYTES)
+		return;
+
+	/* Table 13-1: the row into SRAM at 0xA0000000 */
+	icsp_XferInstruction(0xa00041a4);		/* lui a0, 0xa000 */
+	for (k = 0; k < MM_ROWBYTES; k += 4) {
+		v = mm_word(d + k);
+		icsp_XferInstruction((v & 0xffff0000) | 0x41a5);	/* lui a1, hi */
+		icsp_XferInstruction((v << 16) | 0x50a5);	/* ori a1, a1, lo */
+		icsp_XferInstruction(((UW)k << 16) | 0xf8a4);	/* sw a1, k(a0) */
+		icsp_XferInstruction(0x0c000c00);
+	}
+
+	/* Table 14-1 */
+	icsp_XferInstruction(0x400350a0);	/* 1: ori a1, $0, 0x4003 */
+	icsp_XferInstruction(0x800050c0);	/*    ori a2, $0, 0x8000 */
+	icsp_XferInstruction(0xaa9941b1);	/*    lui s1, 0xaa99 */
+	icsp_XferInstruction(0x66555231);	/*    ori s1, s1, 0x6655 */
+	icsp_XferInstruction(0x556641b2);	/*    lui s2, 0x5566 */
+	icsp_XferInstruction(0x99aa5252);	/*    ori s2, s2, 0x99aa */
+	icsp_XferInstruction(0x000041b0);	/*    lui s0, 0 */
+	icsp_XferInstruction(0xbf8041a4);	/* 2: lui a0, 0xbf80 */
+	icsp_XferInstruction((mm_nvm << 16) | 0x5084);	/* ori a0, a0, NVMCON */
+	icsp_XferInstruction(0x80005260);	/*    ori s3, $0, 0x8000 */
+	/* 3: unlock, BWPAUNLK = 1 (the spec's table repeats step 2's
+	 *    opcodes here; these are the instructions it names) */
+	icsp_XferInstruction(0x0010fa24);	/*    sw s1, 16(a0)  NVMKEY */
+	icsp_XferInstruction(0x0010fa44);	/*    sw s2, 16(a0)  NVMKEY */
+	icsp_XferInstruction(0x0070fa64);	/*    sw s3, 112(a0) NVMBPB */
+	icsp_XferInstruction(0x0c000c00);
+	icsp_XferInstruction((addr & 0xffff0000) | 0x41a8);	/* 4: lui t0, hi */
+	icsp_XferInstruction((addr << 16) | 0x5108);	/*    ori t0, t0, lo */
+	icsp_XferInstruction(0x0020f904);	/*    sw t0, 32(a0)  NVMADDR */
+	icsp_XferInstruction(0x00005200);	/* 5: ori s0, $0, 0 (SRAM) */
+	icsp_XferInstruction(0x0050fa04);	/*    sw s0, 80(a0)  NVMSRCADDR */
+	icsp_XferInstruction(0x0c00eac0);	/* 6: sw a1, 0(a0)   NVMCON = 0x4003 */
+	wait10us();
+	icsp_XferInstruction(0xfa44e8c4);	/* 7: sw s1, 16(a0); sw s2, ... */
+	icsp_XferInstruction(0xeb420010);	/*    ... 16(a0); sw a2, 8(a0) WR */
+	timeout = 100;				/* 8: wait for WR = 0 */
+	do {
+		wait100us();
+		v = mm_read(0xbf800000 | mm_nvm);
+	} while ((v & 0x8000) && !mm_rdfail && (timeout-- > 0));
+	if (mm_rdfail)				/* no reads: give it the max */
+		for (k = 0; k < 5; k++)
+			wait1ms();
+	icsp_XferInstruction(0x0c000c00);	/* 9 */
+	icsp_XferInstruction(0x0c000c00);
+	icsp_XferInstruction(0x400050e0);	/* 10: ori a3, $0, 0x4000 */
+	icsp_XferInstruction(0x0c00ebc1);	/*     sw a3, 4(a0)  NVMCONCLR */
+
+	for (k = 0; (k < MM_ROWBYTES) && !mm_rdfail; k += 4) {
+		v = mm_read(0xa0000000 | (addr + k));	/* through kseg1 */
+		if (mm_rdfail)
+			break;
+		w = mm_word(d + k);
+		if (((addr + k) & ~0x80) == 0x1fc01760)
+			w &= 0x7fffffff;	/* FSIGN/AFSIGN bit 31 reads 0 */
+		if ((v != w) && (mm_errs++ < 8)) {
+			p2ustr("verify error @");
+			p2uuw(addr + k);
+			p2udata(' ');
+			p2uuw(v);
+			p2udata('/');
+			p2uuw(w);
+			p2ustr("\r\n");
+			while (p2urpos != p2uwpos)
+				idletask();
+		}
+	}
+}
+
+static void mm_block(struct writebuf_struct *p)
+{
+	W j;
+
+	while (p->size < BLOCKSIZE)
+		p->d[p->size++] = 0xff;
+	for (j = 0; j < BLOCKSIZE; j += MM_ROWBYTES)
+		mm_row(p->addr + j, p->d + j);
+	idletask();
+}
+
+
 static void writeflash(W isfinal)
 {
 	static const UW pe[] = {
@@ -1567,6 +1751,11 @@ static void writeflash(W isfinal)
 			p2ustr("IDCODE invalid\r\n");
 			goto teardown;
 		}
+		mm_nvm = mm_nvm_for(idcode);
+		mm_errs = 0;
+		mm_rdfail = 0;
+		if (mm_nvm)
+			p2ustr("PIC32MM\r\n");
 
 		/* ---- STATUS check ---- */
 		icsp_SendCommand(MTAP_SW_MTAP);
@@ -1612,6 +1801,8 @@ static void writeflash(W isfinal)
 		if (icsp_enter_serial_exec() < 0) {
 			goto teardown;
 		}
+		if (mm_nvm)
+			goto mm_start;
 
 		/* ---- PE upload ---- */
 		for (i = 0; i < (W)(sizeof(pe) / sizeof(pe[0])); i++)
@@ -1639,6 +1830,35 @@ static void writeflash(W isfinal)
 		icsp_XferInstruction(0);
 
 		icsp_SendCommand(ETAP_FASTDATA);
+	}
+
+mm_start:
+	if (mm_nvm) {
+		/* The config row must be written before the boot Flash's
+		 * first row (reset vector), which otherwise did not take:
+		 * both blocks wait for the end of the file. */
+		if (!isfinal) {
+			new_size = 0;
+			for (i = 0; i < writebufwsize; i++) {
+				if ((writebuf[i].addr == MM_CFGBLOCK) || (writebuf[i].addr == 0x1fc00000)) {
+					if (new_size != i)
+						writebuf[new_size] = writebuf[i];
+					new_size++;
+				} else
+					mm_block(writebuf + i);
+			}
+			p2ustr("flush\r\n");
+			writebufwsize = new_size;
+			return;
+		}
+		for (i = 0; i < writebufwsize; i++)
+			if (writebuf[i].addr == MM_CFGBLOCK)
+				mm_block(writebuf + i);
+		for (i = 0; i < writebufwsize; i++)
+			if (writebuf[i].addr != MM_CFGBLOCK)
+				mm_block(writebuf + i);
+		p2ustr(mm_rdfail ? "verify skipped (no read)\r\n" : mm_errs ? "verify NG\r\n" : "verify ok\r\n");
+		goto teardown;
 	}
 
 	/* ---- Write non-bootflash slots ---- */
@@ -1703,6 +1923,7 @@ static void writeflash(W isfinal)
 teardown:
 	dbg_reg("ICSP: exit", 0);
 	icsp_exit();
+	mm_nvm = 0;
 	writing = 0;
 	writebufwsize = 0;
 	RPA0R = 1; /* UTX1 */
@@ -1981,6 +2202,67 @@ static void pic12_run(void)
 	writebufwsize = 0;
 	RPA0R = 1; /* UTX1 */
 	U1RXR = 4; /* RB2 */
+	p2ustr("run\r\n");
+}
+
+
+/* ":F0": the commands this writer takes at the start of a line */
+static void cmd_help(void)
+{
+	p2ustr(":FF reset\r\n:F0 help\r\n:F1 read ID\r\n");
+	p2ustr("HEX: write (PIC32MX/MM, PIC12F1822)\r\ntext: to target\r\n");
+}
+
+/* ":F1": read the target's ID only (PIC32 IDCODE, else PIC12-family
+ * DEVID), nothing erased or written; the target is reset as it leaves. */
+static void id_only(void)
+{
+	UW id;
+
+	RPA0R = 0; /* i/o */
+	U1RXR = 0; /* dummy:RA2 */
+	writing = 1;
+	icsp_enter();
+	icsp_SetMode(0x1f, 5);
+	icsp_SetMode(0, 1);
+	id = icsp_XferData(0x00000000);
+	if ((id != 0) && (id != 0xffffffff)) {
+		p2ustr("IDCODE:");
+		p2uuw(id);
+		p2ustr("\r\n");
+		/* PIC32MM: also read the DEVID register through serial
+		 * execution, which checks the memory read path without
+		 * erasing anything. */
+		mm_nvm = mm_nvm_for(id);
+		if (mm_nvm && (icsp_enter_serial_exec() == 0)) {
+			mm_rdfail = 0;
+			id = mm_read((mm_nvm == 0x2380) ? 0xbf803b20 : 0xbf803660);
+			p2ustr(mm_rdfail ? "DEVID read failed\r\n" : "DEVID:");
+			if (!mm_rdfail) {
+				p2uuw(id);
+				p2ustr("\r\n");
+			}
+		}
+		mm_nvm = 0;
+		icsp_exit();
+	} else {
+		icsp_exit();
+		p12_enter();
+		p12_load(P12_LOADCONF, 0x3fff);
+		p12_inc(6);
+		id = p12_read(P12_READPM);
+		p12_exit();
+		if ((id != 0) && (id != 0x3fff)) {
+			p2ustr("PIC12 DEVID:");
+			p2uuw(id);
+			p2ustr("\r\n");
+		} else
+			p2ustr("IDCODE invalid\r\n");
+	}
+	writing = 0;
+	RPA0R = 1; /* UTX1 */
+	U1RXR = 4; /* RB2 */
+	LAT_MCLR0 = 1;
 	p2ustr("run\r\n");
 }
 
