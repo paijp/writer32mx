@@ -549,10 +549,7 @@ static struct writebuf_struct {
 	UB d[BLOCKSIZE];
 	UW addr;
 	W size;
-	UB m[BLOCKSIZE / 8];	/* bytes received (PIC32MM double words) */
 } writebuf[WRITEBUFSIZE];
-
-static void mm_slot_new(struct writebuf_struct *p);
 static W writebufwsize = 0;
 
 static W writing = 0;
@@ -1293,6 +1290,17 @@ static W icsp_enter_serial_exec(void)
 static void cmd_help(void);
 static void id_only(void);
 
+/* What the HEX being received is for, found at its first record */
+#define TM_MX	1	/* PIC32MX: 1 KB blocks, rows (writeflash) */
+#define TM_MM	2	/* PIC32MM: double words as they arrive */
+#define TM_PIC12	3	/* PIC12F1822 family: whole image, then rows */
+#define TM_NONE	(-1)	/* no target answered: the file is dropped */
+static W tmode = 0;
+static void tgt_detect(void);
+static void mm_put(UW a, UB c);
+static void mm_end(void);
+static void mm_begin(UW id);
+
 static void rsproc(void)
 {
 	static W linewpos = -1;
@@ -1384,6 +1392,10 @@ static void rsproc(void)
 		linebuf[linewpos++] = c;
 		return;
 	}
+	/* The first data or address record: identify the target and
+	 * receive the rest of the file the way it is written. */
+	if ((tmode == 0) && ((linebuf[3] == 0) || (linebuf[3] == 4)))
+		tgt_detect();
 	switch (linebuf[3]) {
 	default:
 		linewpos = -1;
@@ -1392,11 +1404,15 @@ static void rsproc(void)
 		break;
 	case 1:
 		addrh = 0;	/* the next file starts with no extended address */
-		/* Protocol by address: PIC12 images live below 0x01000000. */
-		if ((!writing) && (writebufwsize > 0) && (writebuf[0].addr < 0x01000000))
+		if (tmode == TM_MM)
+			mm_end();
+		else if (tmode == TM_PIC12)
 			pic12_run();
-		else
+		else if (tmode == TM_MX)
 			writeflash(1);
+		else if (tmode == TM_NONE)
+			p2ustr("run\r\n");
+		tmode = 0;
 		linewpos = -1;
 		return;
 	case 4: /* address-high */
@@ -1419,6 +1435,13 @@ static void rsproc(void)
 		return;
 	}
 
+	if ((tmode == TM_MM) || (tmode == TM_NONE)) {
+		if (tmode == TM_MM)
+			mm_put(addr, c);
+		linewpos++;
+		addr++;
+		return;
+	}
 	wp = get_wp(addr);
 	off = addr - wp->addr;
 	/* Records may come out of address order within a block (PIC32MM
@@ -1426,7 +1449,6 @@ static void rsproc(void)
 	while (wp->size < off)
 		wp->d[wp->size++] = 0xff;
 	wp->d[off] = c;
-	wp->m[off >> 3] |= 1 << (off & 7);
 	if (wp->size == off)
 		wp->size++;
 	linewpos++;
@@ -1461,7 +1483,6 @@ static struct writebuf_struct *get_wp(UW addr)
 	p = writebuf + writebufwsize++;
 	p->addr = l;
 	p->size = 0;
-	mm_slot_new(p);
 	return p;
 }
 
@@ -1551,11 +1572,13 @@ static UW mm_read(UW a)
 
 /*
  * PIC32MM Flash has ECC over each 8-byte double word, which must be
- * programmed once after erase.  The writer programs double words
- * (NVMOP = 0010): one as soon as all its 8 bytes have arrived, the
- * rest at the end of the file with the missing bytes 0xFF.  A double
- * word still incomplete when its block is flushed mid-stream (CDC) is
- * kept in mm_frag[] and merged back if the block comes again.
+ * programmed once after erase.  The CDC writer identifies the target at
+ * the first HEX record and, for PIC32MM, programs double words (NVMOP =
+ * 0010) as they arrive: one as soon as all its 8 bytes are in, the rest
+ * at the end of the file with the missing bytes 0xFF.  Incomplete double
+ * words wait in mm_frag[].  The config row and the boot Flash's first
+ * row wait for the end of the file and go first, config first (with
+ * row writes the first row did not take before the config row).
  */
 #define MM_FRAGS 64
 static struct {
@@ -1563,26 +1586,6 @@ static struct {
 	UB d[8];
 	UB m;		/* bytes present */
 } mm_frag[MM_FRAGS];
-
-static void mm_slot_new(struct writebuf_struct *p)
-{
-	W i, k, off;
-
-	for (i = 0; i < BLOCKSIZE / 8; i++)
-		p->m[i] = 0;
-	for (i = 0; i < MM_FRAGS; i++) {
-		if ((mm_frag[i].a == 0) || ((mm_frag[i].a & ADDRHMASK) != p->addr))
-			continue;
-		off = mm_frag[i].a - p->addr;
-		while (p->size < off + 8)
-			p->d[p->size++] = 0xff;
-		for (k = 0; k < 8; k++)
-			if (mm_frag[i].m & (1 << k))
-				p->d[off + k] = mm_frag[i].d[k];
-		p->m[off >> 3] |= mm_frag[i].m;
-		mm_frag[i].a = 0;
-	}
-}
 
 /* Table 14-1 steps 1-3 for double-word writes, once per batch: a1 =
  * NVMCON value (WREN, NVMOP = 0010), a2 = WR, s1/s2 = unlock keys,
@@ -1660,66 +1663,6 @@ static void mm_dw(UW addr, const UB *d, UB m)
 		}
 	}
 }
-
-/* Keep an incomplete double word for later; when full, program the
- * oldest now (its later bytes would then be lost: reported). */
-static void mm_frag_put(UW a, const UB *d, UB m)
-{
-	W i, k;
-
-	for (i = 0; i < MM_FRAGS; i++)
-		if (mm_frag[i].a == 0)
-			break;
-	if (i == MM_FRAGS) {
-		p2ustr("dword table full @");
-		p2uuw(a);
-		p2ustr("\r\n");
-		mm_dw(a, d, m);
-		return;
-	}
-	mm_frag[i].a = a;
-	for (k = 0; k < 8; k++)
-		mm_frag[i].d[k] = d[k];
-	mm_frag[i].m = m;
-}
-
-/* final: the file has ended, so incomplete double words are written too */
-static void mm_block(struct writebuf_struct *p, W final)
-{
-	W j;
-	UB m;
-
-	mm_dwprep();
-	for (j = 0; j < BLOCKSIZE; j += 8) {
-		if (p->size < j + 8) {
-			while (p->size < BLOCKSIZE)
-				p->d[p->size++] = 0xff;
-		}
-		m = p->m[j >> 3];
-		if (m == 0)
-			continue;
-		if ((m != 0xff) && !final)
-			mm_frag_put(p->addr + j, p->d + j, m);
-		else
-			mm_dw(p->addr + j, p->d + j, m);
-	}
-	idletask();
-}
-
-static void mm_frag_flush(void)
-{
-	W i;
-
-	mm_dwprep();
-	for (i = 0; i < MM_FRAGS; i++)
-		if (mm_frag[i].a) {
-			mm_dw(mm_frag[i].a, mm_frag[i].d, mm_frag[i].m);
-			mm_frag[i].a = 0;
-		}
-}
-
-
-
 
 static void writeflash(W isfinal)
 {
@@ -1830,11 +1773,6 @@ static void writeflash(W isfinal)
 			p2ustr("IDCODE invalid\r\n");
 			goto teardown;
 		}
-		mm_nvm = mm_nvm_for(idcode);
-		mm_errs = 0;
-		mm_rdfail = 0;
-		if (mm_nvm)
-			p2ustr("PIC32MM\r\n");
 
 		/* ---- STATUS check ---- */
 		icsp_SendCommand(MTAP_SW_MTAP);
@@ -1880,8 +1818,6 @@ static void writeflash(W isfinal)
 		if (icsp_enter_serial_exec() < 0) {
 			goto teardown;
 		}
-		if (mm_nvm)
-			goto mm_start;
 
 		/* ---- PE upload ---- */
 		for (i = 0; i < (W)(sizeof(pe) / sizeof(pe[0])); i++)
@@ -1909,36 +1845,6 @@ static void writeflash(W isfinal)
 		icsp_XferInstruction(0);
 
 		icsp_SendCommand(ETAP_FASTDATA);
-	}
-
-mm_start:
-	if (mm_nvm) {
-		/* The config row must be written before the boot Flash's
-		 * first row (reset vector), which otherwise did not take:
-		 * both blocks wait for the end of the file. */
-		if (!isfinal) {
-			new_size = 0;
-			for (i = 0; i < writebufwsize; i++) {
-				if ((writebuf[i].addr == MM_CFGBLOCK) || (writebuf[i].addr == 0x1fc00000)) {
-					if (new_size != i)
-						writebuf[new_size] = writebuf[i];
-					new_size++;
-				} else
-					mm_block(writebuf + i, 0);
-			}
-			p2ustr("flush\r\n");
-			writebufwsize = new_size;
-			return;
-		}
-		for (i = 0; i < writebufwsize; i++)
-			if (writebuf[i].addr == MM_CFGBLOCK)
-				mm_block(writebuf + i, 1);
-		for (i = 0; i < writebufwsize; i++)
-			if (writebuf[i].addr != MM_CFGBLOCK)
-				mm_block(writebuf + i, 1);
-		mm_frag_flush();
-		p2ustr(mm_rdfail ? "verify skipped (no read)\r\n" : mm_errs ? "verify NG\r\n" : "verify ok\r\n");
-		goto teardown;
 	}
 
 	/* ---- Write non-bootflash slots ---- */
@@ -2339,6 +2245,157 @@ static void id_only(void)
 		} else
 			p2ustr("IDCODE invalid\r\n");
 	}
+	writing = 0;
+	RPB0R = 2; /* UTX2 */
+	U2RXR = 2; /* RB1 */
+	LAT_MCLR0 = 1;
+	p2ustr("run\r\n");
+}
+
+
+/* At the first HEX record: read the IDCODE; for PIC32MM stay in ICSP,
+ * erase and get ready to stream double words; for PIC32MX leave it to
+ * writeflash(); else try the PIC12 family. */
+static void tgt_detect(void)
+{
+	UW id;
+
+	RPB0R = 0; /* i/o */
+	U2RXR = 0; /* dummy:RA1 */
+	writing = 1;
+	icsp_enter();
+	icsp_SetMode(0x1f, 5);
+	icsp_SetMode(0, 1);
+	id = icsp_XferData(0x00000000);
+	if ((id != 0) && (id != 0xffffffff)) {
+		mm_nvm = mm_nvm_for(id);
+		if (mm_nvm) {
+			mm_begin(id);
+			if (tmode == TM_MM)
+				return;
+		} else {
+			icsp_exit();
+			tmode = TM_MX;
+		}
+	} else {
+		icsp_exit();
+		p12_enter();
+		p12_load(P12_LOADCONF, 0x3fff);
+		p12_inc(6);
+		id = p12_read(P12_READPM);
+		p12_exit();
+		if ((id != 0) && (id != 0x3fff))
+			tmode = TM_PIC12;
+		else {
+			tmode = TM_NONE;
+			p2ustr("writing\r\nIDCODE invalid\r\n");
+		}
+	}
+	writing = 0;
+	RPB0R = 2; /* UTX2 */
+	U2RXR = 2; /* RB1 */
+}
+
+static UB mm_dfd[2][256];	/* deferred: boot Flash first row, config row */
+static UB mm_dfm[2][32];
+static W mm_rr = 0;
+
+/* PIC32MM: erase, serial execution, then stream (tmode = TM_MM) */
+static void mm_begin(UW id)
+{
+	UW status;
+	W i, timeout;
+
+	p2ustr("writing\r\nIDCODE:");
+	p2uuw(id);
+	p2ustr("\r\nPIC32MM\r\n");
+	icsp_SendCommand(MTAP_SW_MTAP);
+	icsp_SendCommand(MTAP_COMMAND);
+	icsp_XferData8(MCHP_ERASE);
+	wait200ms();
+	wait200ms();
+	timeout = 10000;
+	do {
+		status = icsp_XferData8(MCHP_STATUS);
+		if (!(status & STAT_FCBUSY))
+			break;
+	} while (timeout-- > 0);
+	if ((timeout <= 0) || (icsp_enter_serial_exec() < 0)) {
+		p2ustr("FCBUSY stuck after erase\r\n");
+		icsp_exit();
+		mm_nvm = 0;
+		tmode = TM_NONE;
+		return;
+	}
+	mm_errs = 0;
+	mm_rdfail = 0;
+	for (i = 0; i < MM_FRAGS; i++)
+		mm_frag[i].a = 0;
+	for (i = 0; i < 32; i++)
+		mm_dfm[0][i] = mm_dfm[1][i] = 0;
+	mm_dwprep();
+	tmode = TM_MM;
+}
+
+/* One byte of the image for a PIC32MM target */
+static void mm_put(UW a, UB c)
+{
+	W i, k, f = -1;
+
+	if (((a & ~0xff) == 0x1fc00000) || ((a & ~0xff) == 0x1fc01700)) {
+		k = ((a & ~0xff) == 0x1fc00000) ? 0 : 1;
+		mm_dfd[k][a & 0xff] = c;
+		mm_dfm[k][(a & 0xff) >> 3] |= 1 << (a & 7);
+		return;
+	}
+	for (i = 0; i < MM_FRAGS; i++) {
+		if (mm_frag[i].a == (a & ~7))
+			break;
+		if ((f < 0) && (mm_frag[i].a == 0))
+			f = i;
+	}
+	if (i == MM_FRAGS) {
+		if (f < 0) {	/* table full: the next one goes early */
+			f = mm_rr;
+			mm_rr = (mm_rr + 1) % MM_FRAGS;
+			p2ustr("dword early @");
+			p2uuw(mm_frag[f].a);
+			p2ustr("\r\n");
+			mm_dw(mm_frag[f].a, mm_frag[f].d, mm_frag[f].m);
+		}
+		i = f;
+		mm_frag[i].a = a & ~7;
+		mm_frag[i].m = 0;
+		for (k = 0; k < 8; k++)
+			mm_frag[i].d[k] = 0xff;
+	}
+	mm_frag[i].d[a & 7] = c;
+	mm_frag[i].m |= 1 << (a & 7);
+	if (mm_frag[i].m == 0xff) {
+		mm_dw(mm_frag[i].a, mm_frag[i].d, 0xff);
+		mm_frag[i].a = 0;
+	}
+}
+
+/* End of file for a PIC32MM target: config row, boot Flash's first
+ * row, then the incomplete double words; leave ICSP and run. */
+static void mm_end(void)
+{
+	W i, k;
+	static const UW base[2] = { 0x1fc01700, 0x1fc00000 };
+
+	for (k = 0; k < 2; k++)
+		for (i = 0; i < 32; i++)
+			if (mm_dfm[1 - k][i])
+				mm_dw(base[k] + 8 * i, mm_dfd[1 - k] + 8 * i, mm_dfm[1 - k][i]);
+	for (i = 0; i < MM_FRAGS; i++)
+		if (mm_frag[i].a) {
+			mm_dw(mm_frag[i].a, mm_frag[i].d, mm_frag[i].m);
+			mm_frag[i].a = 0;
+		}
+	p2ustr(mm_rdfail ? "verify skipped (no read)\r\n" : mm_errs ? "verify NG\r\n" : "verify ok\r\n");
+	icsp_exit();
+	mm_nvm = 0;
 	writing = 0;
 	RPB0R = 2; /* UTX2 */
 	U2RXR = 2; /* RB1 */
