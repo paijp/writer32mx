@@ -116,21 +116,21 @@ Microchip PIC32 Memory-Usage Report
 kseg0 Program-Memory Usage
 section                    address  length [bytes]      (dec)  Description
 -------                 ----------  -------------------------  -----------
-.text                   0x9d000000         0x2bfc       11260  App's exec code 
-.rodata                 0x9d002bfc          0x27c         636  Read-only const 
-.text                   0x9d002e78          0x168         360  App's exec code 
-.text.general_exception 0x9d002fe0           0xdc         220   
-.text                   0x9d0030bc           0xa8         168  App's exec code 
-.text.main_entry        0x9d003164           0x54          84   
-.text._bootstrap_except 0x9d0031b8           0x48          72   
-.text._general_exceptio 0x9d003200           0x48          72   
-.vector_default         0x9d003248           0x48          72   
-.text                   0x9d003290           0x44          68  App's exec code 
-.dinit                  0x9d0032d4           0x40          64   
-.text                   0x9d003314           0x18          24  App's exec code 
-.text._on_reset         0x9d00332c            0x8           8   
-.text._on_bootstrap     0x9d003334            0x8           8   
-      Total kseg0_program_mem used  :      0x333c       13116  5.1% of 0x3f000
+.text                   0x9d000000         0x3684       13956  App's exec code 
+.rodata                 0x9d003684          0x334         820  Read-only const 
+.text                   0x9d0039b8          0x168         360  App's exec code 
+.text.general_exception 0x9d003b20           0xdc         220   
+.text                   0x9d003bfc           0xa8         168  App's exec code 
+.text.main_entry        0x9d003ca4           0x54          84   
+.text._bootstrap_except 0x9d003cf8           0x48          72   
+.text._general_exceptio 0x9d003d40           0x48          72   
+.vector_default         0x9d003d88           0x48          72   
+.text                   0x9d003dd0           0x44          68  App's exec code 
+.dinit                  0x9d003e14           0x40          64   
+.text                   0x9d003e54           0x18          24  App's exec code 
+.text._on_reset         0x9d003e6c            0x8           8   
+.text._on_bootstrap     0x9d003e74            0x8           8   
+      Total kseg0_program_mem used  :      0x3e7c       15996  6.2% of 0x3f000
 
 kseg0 Boot-Memory Usage
 section                    address  length [bytes]      (dec)  Description
@@ -194,7 +194,7 @@ section                    address  length [bytes]      (dec)  Description
 .bev_excpt              0xbfc00380           0x10          16  BEV-Exception 
          Total kseg1_boot_mem used  :       0x1f4         500  42.8% of 0x490
         --------------------------------------------------------------------------
-         Total Program Memory used  :      0x36a0       13984  5.3% of 0x40490
+         Total Program Memory used  :      0x41e0       16864  6.4% of 0x40490
         --------------------------------------------------------------------------
 
 
@@ -202,11 +202,11 @@ kseg1 Data-Memory Usage
 section                    address  length [bytes]      (dec)  Description
 -------                 ----------  -------------------------  -----------
 .sdata                  0xa0000000           0x14          20  Small init data 
-.sbss                   0xa0000014           0x50          80  Small uninit data 
+.sbss                   0xa0000014           0x5c          92  Small uninit data 
 .bss                    0xa0000200         0x8a00       35328  Uninitialized data 
-         Total kseg1_data_mem used  :      0x8a64       35428  54.1% of 0x10000
+         Total kseg1_data_mem used  :      0x8a70       35440  54.1% of 0x10000
         --------------------------------------------------------------------------
-            Total Data Memory used  :      0x8a64       35428  54.1% of 0x10000
+            Total Data Memory used  :      0x8a70       35440  54.1% of 0x10000
         --------------------------------------------------------------------------
 
 
@@ -847,22 +847,22 @@ END GROUP
                 0xa0000014                _data_end = .
                 0xa0000014                _bss_begin = .
 
-.sbss           0xa0000014       0x50
+.sbss           0xa0000014       0x5c
                 0xa0000014                _sbss_begin = .
  *(.dynsbss)
  *(.sbss .sbss.* .gnu.linkonce.sb.*)
- .sbss          0xa0000014       0x50 writer32mxcdc.o
+ .sbss          0xa0000014       0x5c writer32mxcdc.o
  *(.scommon)
-                0xa0000064                _sbss_end = .
-                0xa0000064                . = ALIGN (0x4)
+                0xa0000070                _sbss_end = .
+                0xa0000070                . = ALIGN (0x4)
 
-.bss            0xa0000064        0x0
+.bss            0xa0000070        0x0
  *(.dynbss)
  *(COMMON)
-                0xa0000064                . = ALIGN ((. != 0x0)?0x4:0x1)
-                0xa0000064                . = ALIGN (0x4)
-                0xa0000064                _end = .
-                0xa0000064                _bss_end = .
+                0xa0000070                . = ALIGN ((. != 0x0)?0x4:0x1)
+                0xa0000070                . = ALIGN (0x4)
+                0xa0000070                _end = .
+                0xa0000070                _bss_end = .
                 0x00010000                _bmxdudba_address = 0x10000
                 0x00010000                _bmxdupba_address = 0x10000
 
@@ -883,14 +883,14 @@ END GROUP
  *(.gptab.bss)
  *(.gptab.sbss)
 
-.mdebug.abi32   0xa0000064        0x0
+.mdebug.abi32   0xa0000070        0x0
  *(.mdebug.abi32)
- .mdebug.abi32  0xa0000064        0x0 writer32mxcdc.o
- .mdebug.abi32  0xa0000064        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-bootstrap-exception-handler.o)
- .mdebug.abi32  0xa0000064        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-reset.o)
- .mdebug.abi32  0xa0000064        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-bootstrap.o)
- .mdebug.abi32  0xa0000064        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-general-exception-handler.o)
- .mdebug.abi32  0xa0000064        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(defaultinterrupt.o)
+ .mdebug.abi32  0xa0000070        0x0 writer32mxcdc.o
+ .mdebug.abi32  0xa0000070        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-bootstrap-exception-handler.o)
+ .mdebug.abi32  0xa0000070        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-reset.o)
+ .mdebug.abi32  0xa0000070        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-bootstrap.o)
+ .mdebug.abi32  0xa0000070        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-general-exception-handler.o)
+ .mdebug.abi32  0xa0000070        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(defaultinterrupt.o)
 
 .mdebug.abiN32
  *(.mdebug.abiN32)
@@ -1428,73 +1428,73 @@ LOAD data_init
                 0xbfc00480       0x2c /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/debug-exception-return.o
                 0xbfc00480                __DbgExecReturn
 
-.text           0x9d000000     0x2bfc
- .text          0x9d000000     0x2bfc writer32mxcdc.o
-                0x9d002030                main
+.text           0x9d000000     0x3684
+ .text          0x9d000000     0x3684 writer32mxcdc.o
+                0x9d002880                main
 
-.rodata         0x9d002bfc      0x27c
- .rodata        0x9d002bfc      0x27c writer32mxcdc.o
+.rodata         0x9d003684      0x334
+ .rodata        0x9d003684      0x334 writer32mxcdc.o
 
-.text           0x9d002e78      0x168
- .text          0x9d002e78      0x168 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(memcpy.o)
-                0x9d002e78                memcpy
+.text           0x9d0039b8      0x168
+ .text          0x9d0039b8      0x168 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(memcpy.o)
+                0x9d0039b8                memcpy
 
 .text.general_exception
-                0x9d002fe0       0xdc
+                0x9d003b20       0xdc
  .text.general_exception
-                0x9d002fe0       0xdc /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(general-exception.o)
-                0x9d002fe0                _general_exception_context
+                0x9d003b20       0xdc /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(general-exception.o)
+                0x9d003b20                _general_exception_context
 
-.text           0x9d0030bc       0xa8
- .text          0x9d0030bc       0xa8 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(memset.o)
-                0x9d0030bc                memset
+.text           0x9d003bfc       0xa8
+ .text          0x9d003bfc       0xa8 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(memset.o)
+                0x9d003bfc                memset
 
 .text.main_entry
-                0x9d003164       0x54
+                0x9d003ca4       0x54
  .text.main_entry
-                0x9d003164       0x54 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/./proc/32MX270F256B/crt0_mips32r2.o
-                0x9d003198                __crt0_exit
+                0x9d003ca4       0x54 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/./proc/32MX270F256B/crt0_mips32r2.o
+                0x9d003cd8                __crt0_exit
 
 .text._bootstrap_exception_handler
-                0x9d0031b8       0x48
+                0x9d003cf8       0x48
  .text._bootstrap_exception_handler
-                0x9d0031b8       0x48 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-bootstrap-exception-handler.o)
-                0x9d0031b8                _bootstrap_exception_handler
+                0x9d003cf8       0x48 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-bootstrap-exception-handler.o)
+                0x9d003cf8                _bootstrap_exception_handler
 
 .text._general_exception_handler
-                0x9d003200       0x48
+                0x9d003d40       0x48
  .text._general_exception_handler
-                0x9d003200       0x48 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-general-exception-handler.o)
-                0x9d003200                _general_exception_handler
+                0x9d003d40       0x48 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-general-exception-handler.o)
+                0x9d003d40                _general_exception_handler
 
 .vector_default
-                0x9d003248       0x48
+                0x9d003d88       0x48
  .vector_default
-                0x9d003248       0x48 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(defaultinterrupt.o)
-                0x9d003248                _DefaultInterrupt
+                0x9d003d88       0x48 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(defaultinterrupt.o)
+                0x9d003d88                _DefaultInterrupt
 
-.text           0x9d003290       0x44
- .text          0x9d003290       0x44 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/pic32_software_reset.o
-                0x9d003290                __pic32_software_reset
+.text           0x9d003dd0       0x44
+ .text          0x9d003dd0       0x44 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/pic32_software_reset.o
+                0x9d003dd0                __pic32_software_reset
 
-.dinit          0x9d0032d4       0x40
- .dinit         0x9d0032d4       0x40 data_init
+.dinit          0x9d003e14       0x40
+ .dinit         0x9d003e14       0x40 data_init
 
-.text           0x9d003314       0x18
- .text          0x9d003314       0x18 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-nmi-handler.o)
-                0x9d003314                _nmi_handler
+.text           0x9d003e54       0x18
+ .text          0x9d003e54       0x18 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-nmi-handler.o)
+                0x9d003e54                _nmi_handler
 
 .text._on_reset
-                0x9d00332c        0x8
+                0x9d003e6c        0x8
  .text._on_reset
-                0x9d00332c        0x8 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-reset.o)
-                0x9d00332c                _on_reset
+                0x9d003e6c        0x8 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-reset.o)
+                0x9d003e6c                _on_reset
 
 .text._on_bootstrap
-                0x9d003334        0x8
+                0x9d003e74        0x8
  .text._on_bootstrap
-                0x9d003334        0x8 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-bootstrap.o)
-                0x9d003334                _on_bootstrap
+                0x9d003e74        0x8 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(default-on-bootstrap.o)
+                0x9d003e74                _on_bootstrap
 
 .text           0x00000000        0x0
  .text          0x00000000        0x0 /opt/microchip/xc32/v1.42/bin/bin/../../lib/gcc/pic32mx/4.8.3/../../../../pic32mx/lib/no-float/libpic32.a(defaultinterrupt.o)
